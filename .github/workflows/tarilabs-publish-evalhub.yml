@@ -1,0 +1,111 @@
+name: Build and Push Skill Eval Container ON FORK (on-demand)
+
+# Fork-only workflow: unlike container-build-evals-skills-evalhub.yml (push to
+# main), this one lives only on the fork default branch and can build and
+# publish any ref on demand, without the target branch carrying any
+# fork-specific workflow changes. Tags the image with the branch name and the
+# full SHA of the built commit; only the default branch also gets "latest".
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to build and publish (defaults to main)
+        default: main
+        type: string
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Must match the image published by container-build-evals-skills-evalhub.yml,
+  # so that the container-gc.yml retention policy applies to it as well.
+  IMAGE: ghcr.io/${{ github.repository_owner }}/rhoai-mcp-evals-skills-evalhub
+
+jobs:
+  build:
+    name: Build and push eval image
+    # Skip workflow_run for the default branch: pushes to main are already
+    # covered by container-build-evals-skills-evalhub.yml.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch != github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.event.workflow_run.head_sha || github.ref }}
+          persist-credentials: false
+
+      - name: Set up QEMU for ARM64
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate image tags and labels
+        id: meta
+        env:
+          REF_NAME: ${{ inputs.ref || github.event.workflow_run.head_branch || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          branch_tag="$(printf '%s' "$REF_NAME" | sed -E 's/[^A-Za-z0-9_.-]+/-/g' | cut -c1-120)"
+          if [ -z "$branch_tag" ]; then
+            echo '::error::Could not resolve a branch tag for this ref.' >&2
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          {
+            echo "branch-tag=${branch_tag}"
+            echo "sha=${sha}"
+            echo "tags<<TAGS_EOF"
+            echo "${IMAGE}:${branch_tag}"
+            [ "$branch_tag" != "$sha" ] && echo "${IMAGE}:${sha}"
+            if [ "$REF_NAME" = "$DEFAULT_BRANCH" ] || [ "$REF_NAME" = "refs/heads/$DEFAULT_BRANCH" ]; then
+              echo "${IMAGE}:latest"
+            fi
+            echo "TAGS_EOF"
+            echo "labels=org.opencontainers.image.revision=${sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the multi-platform image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: evals/evalhub/Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: SOURCE_REVISION=${{ steps.meta.outputs.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=skill-eval
+          cache-to: type=gha,scope=skill-eval,mode=max
+
+      - name: Report the image reference for EvalHub
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_BRANCH_TAG: ${{ steps.meta.outputs.branch-tag }}
+        run: |
+          printf 'EvalHub image for %s: `%s@%s`\n' "$IMAGE_BRANCH_TAG" "${IMAGE,,}" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
